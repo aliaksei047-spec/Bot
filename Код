@@ -1,0 +1,247 @@
+//@version=6
+strategy("Торговый бот okx)",
+     overlay=true,
+     pyramiding=3,
+     process_orders_on_close=true)
+
+// === ПАРАМЕТРЫ ===
+emaFastLen  = input.int(20,  "EMA Fast")
+emaSlowLen  = input.int(50,  "EMA Slow (фильтр)")
+useAdx      = input.bool(true, "Фильтр по ADX")
+adxLen      = input.int(14, "ADX период", minval=5)
+adxMin      = input.float(18.0, "Мин. ADX", step=0.5)
+
+atrLen      = input.int(14, "ATR период", minval=5)
+slATR       = input.float(1.5, "Стоп (в ATR)", step=0.1)   // 1.5–2.0
+tpATR       = input.float(3.0, "Тейк (в ATR)",  step=0.1)  // 2.5–4.0
+
+minSpreadPc = input.float(0.20, "Мин. расхождение EMA (% от цены)", step=0.05)
+
+beFeePc     = input.float(0.20, "Буфер Б/У (% на комиссии+slip)", step=0.05)  // 0.20% = 0.12% комсы + ~0.08% slip
+beOffsetATR = input.float(0.0,  "Доп. буфер Б/У (в ATR)", step=0.1)
+
+
+// === Вебхук: настройка и сборка JSON ===
+useAlerts   = input.bool(true, "Отправлять webhook-оповещения")
+secretInput = input.string("SuperBot_version_100", "Secret")  // ← замени на свой TV_SHARED_SECRET
+
+f_json(_side, _qty) =>
+    '{"secret":"' + secretInput + '","symbol":"{{ticker}}","side":"' + _side + '","qty":' + str.tostring(_qty) + ',"type":"market","client_id":"TV-{{ticker}}-{{time}}"}'
+
+f_alert(_side, _qty) =>
+    if useAlerts and _qty > 0
+        alert(f_json(_side, _qty), alert.freq_once_per_bar_close)
+
+// --- Плечо и запас маржи ---
+useLevCap   = input.bool(true,  "Учесть лимит по плечу (cap)")
+leverageInp = input.float(5.0,  "Плечо (x)", step=0.5, minval=1)
+marginBufPc = input.float(10.0, "Запас по марже (%)", step=1.0)
+levSyncHint  = input.string("Синхронизируй это поле с плечом в Свойствах стратегии","Подсказка", options=["Синхронизируй это поле с плечом в Свойствах стратегии"])
+
+// --- Добор (лонг) ---
+addEnabled  = input.bool(true,  "Добор (лонг)")
+addMax      = input.int(2,      "Макс. доборов (лонг)", minval=0, maxval=5)
+addAfterR   = input.float(1.0,  "Разрешить добор после прибыли (R)", step=0.25)
+addStepATR  = input.float(1.2,  "Мин. дистанция между доборами (ATR)", step=0.1)
+riskPercTot = input.float(2.0,  "Макс. общий риск по лонгу (%)", step=0.5) // не ниже вашего riskPerc
+addMaxEff   = math.min(addMax, 3)   // 3 — значение pyramiding в шапке
+
+// Режим торговли
+tradeMode  = input.string("Both", "Режим торговли", options = ["Both", "Long only", "Short only"])
+allowLong  = tradeMode != "Short only"
+allowShort = tradeMode != "Long only"
+
+// Диапазон теста
+testStart   = input.time(timestamp("2025-08-01"), "Начало теста", confirm=true)
+testEnd     = input.time(timestamp("2025-08-25"), "Конец теста",  confirm=true)
+inRange     = time >= testStart and time <= testEnd
+prevInRange = bar_index > 0 ? inRange[1] : false
+justStarted = inRange and not prevInRange
+justFinished= not inRange and prevInRange
+
+// Риск-менеджмент
+riskPerc   = input.float(2.0, "Риск на сделку (%)", step=0.5)
+minQtyInp  = input.float(0.0, "Мин. размер (опц.)", step=0.0001)
+qtyStepInp = input.float(0.0, "Шаг количества (опц.)", step=0.0001)
+
+// Безубыток/трейлинг
+beR       = input.float(1.25, "Перевод в б/у при прибыли (в R)", step=0.25)
+trailATR  = input.float(1.2, "Трейлинг после б/у (в ATR)", step=0.1)
+
+// --- Глобальные переменные для добора/визуализации ---
+var float lastAddPriceLong = na
+var int   addCountLong     = 0
+var bool  addCondHit       = false
+var bool  addSent          = false
+
+// === ИНДИКАТОРЫ ===
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+[plusDI, minusDI, adx] = ta.dmi(adxLen, adxLen)
+atrVal  = ta.atr(atrLen)
+
+// Сброс флагов на каждом баре
+addCondHit := false
+addSent    := false
+
+// Сброс счётчиков, когда позиции нет
+if strategy.position_size == 0
+    lastAddPriceLong := na
+    addCountLong     := 0
+
+// === ФИЛЬТРЫ СИГНАЛОВ ===
+longCond  = close > emaFast
+shortCond = close < emaFast
+
+if useAdx
+    longCond  := longCond  and adx >= adxMin
+    shortCond := shortCond and adx >= adxMin
+
+emaSpreadPc = math.abs(emaFast - emaSlow) / close * 100.0
+longCond  := longCond  and emaSpreadPc >= minSpreadPc
+shortCond := shortCond and emaSpreadPc >= minSpreadPc
+
+// === ЧИСТЫЙ СТАРТ/ФИНИШ В ОКНЕ ТЕСТА ===
+if justStarted and strategy.position_size != 0
+    strategy.close("Long")
+    strategy.close("Short")
+if justFinished and strategy.position_size != 0
+    strategy.close("Long")
+    strategy.close("Short")
+
+// === РАЗМЕР ПОЗИЦИИ ОТ РИСКА ===
+riskAmount   = strategy.equity * riskPerc / 100.0
+baseDistance = atrVal * slATR
+qtyRaw       = baseDistance > 0 ? (riskAmount / baseDistance) : 0.0
+qtyAdjMin    = math.max(qtyRaw, minQtyInp)
+qtyFinal     = qtyStepInp > 0 ? math.floor(qtyAdjMin / qtyStepInp) * qtyStepInp : qtyAdjMin
+
+// --- кап по плечу (лимитируем нотационал позиции) ---
+if useLevCap
+    maxNotional = strategy.equity * leverageInp * (1.0 - marginBufPc/100.0)
+    capQty      = close > 0 ? (maxNotional / close) : qtyFinal
+    qtyFinal    := math.min(qtyFinal, capQty)
+
+// === ВХОДЫ ===
+canLong  = inRange and allowLong  and longCond  and strategy.position_size <= 0
+canShort = inRange and allowShort and shortCond and strategy.position_size >= 0
+if canLong and qtyFinal > 0
+    strategy.entry("Long",  strategy.long,  qty=qtyFinal)
+    f_alert("buy",  qtyFinal)
+if canShort and qtyFinal > 0
+    strategy.entry("Short", strategy.short, qty=qtyFinal)
+    f_alert("sell", qtyFinal)
+
+// === ДИНАМИЧЕСКИЕ СТОПЫ (var) ===
+var float longStopDyn  = na
+var float shortStopDyn = na
+if strategy.position_size == 0
+    longStopDyn  := na
+    shortStopDyn := na
+
+// --- ЛОНГ: стоп, трейл, ДОБОР, выход ---
+if strategy.position_size > 0
+    avg = strategy.position_avg_price
+
+    // базовые уровни
+    initStopLong = avg - atrVal * slATR
+    limitLong    = avg + atrVal * tpATR
+
+    // инициализация/ужесточение стопа
+    if na(longStopDyn)
+        longStopDyn := initStopLong
+    else
+        longStopDyn := math.max(longStopDyn, initStopLong)
+
+    // текущая прибыль в R
+    riskPerUnitLong = avg - initStopLong
+    currRLong = riskPerUnitLong > 0 ? (close - avg) / riskPerUnitLong : 0.0
+
+// перевод в б/у+ (учесть комиссию) и трейлинг
+    if currRLong >= beR
+        feeBuf     = avg * (beFeePc / 100.0)
+        atrBuf     = atrVal * beOffsetATR 
+        beStop     = avg + feeBuf + atrVal * beOffsetATR
+        trailLevel = close - atrVal * trailATR
+        longStopDyn := math.max(longStopDyn, math.max(beStop, trailLevel))
+
+    // === ДОБОР ТОЛЬКО ДЛЯ ЛОНГА (по откату к EMA Fast) ===
+    if addEnabled and addCountLong < addMaxEff and currRLong >= addAfterR
+        addTrigger = (low <= emaFast) and (close > emaFast)
+        refPrice   = na(lastAddPriceLong) ? avg : lastAddPriceLong
+        farEnough  = (close - refPrice) >= (atrVal * addStepATR)
+        addCondHit := addTrigger and farEnough
+
+        if addCondHit
+            totalRiskAllowed = strategy.equity * math.max(riskPercTot, riskPerc) / 100.0
+            currRisk         = (avg - longStopDyn) * strategy.position_size
+            remainingRisk    = math.max(totalRiskAllowed - currRisk, 0)
+            perUnitRisk      = math.max(close - longStopDyn, 1e-10)
+            addQtyRaw        = perUnitRisk > 0 ? (remainingRisk / perUnitRisk) : 0.0
+            addQtyAdj        = math.max(addQtyRaw, minQtyInp)
+            addQty           = qtyStepInp > 0 ? math.floor(addQtyAdj / qtyStepInp) * qtyStepInp : addQtyAdj
+
+            if addQty > 0
+                strategy.entry("Long-add-" + str.tostring(addCountLong + 1), strategy.long, qty=addQty)
+                f_alert("buy", addQty)
+                lastAddPriceLong := close
+                addCountLong     += 1
+                addSent          := true
+
+            if useLevCap
+                usedNotional   = math.abs(strategy.position_size) * close
+                maxNotionalTot = strategy.equity * leverageInp * (1.0 - marginBufPc / 100.0)
+                remainNotional = math.max(maxNotionalTot - usedNotional, 0)
+                capAddQty      = close > 0 ? (remainNotional / close) : 0.0
+                addQty         := math.min(addQty, capAddQty)
+
+    // ==== триггеры фактического выхода (касание TP/SL) ====
+    longStopHit = (low  <= longStopDyn)
+    longTpHit   = (high >= limitLong)
+    if (longStopHit or longTpHit)
+        f_alert("sell", math.abs(strategy.position_size))
+
+    // единый выход (для тестов/визуализации)
+    strategy.exit("Exit Long", from_entry="Long", stop=longStopDyn, limit=limitLong)
+
+// --- ШОРТ: стоп, трейл, выход (без доборов) ---
+if strategy.position_size < 0
+    avg = strategy.position_avg_price
+
+    initStopShort = avg + atrVal * slATR
+    limitShort    = avg - atrVal * tpATR
+
+    if na(shortStopDyn)
+        shortStopDyn := initStopShort
+    else
+        shortStopDyn := math.min(shortStopDyn, initStopShort)
+
+    riskPerUnitShort = initStopShort - avg
+    currRShort = riskPerUnitShort > 0 ? (avg - close) / riskPerUnitShort : 0.0
+
+    if currRShort >= beR
+        feeBufS     = avg * (beFeePc / 100.0)
+        atrBufS     = atrVal * beOffsetATR
+        beStopS     = avg - feeBufS - atrVal * beOffsetATR
+        trailS      = close + atrVal * trailATR
+        shortStopDyn := math.min(shortStopDyn, math.min(beStopS, trailS))
+
+    // триггеры фактического выхода (касание TP/SL)
+    shortStopHit = (high >= shortStopDyn)
+    shortTpHit   = (low  <= limitShort)
+    if (shortStopHit or shortTpHit)
+        f_alert("buy", math.abs(strategy.position_size))
+
+    strategy.exit("Exit Short", from_entry="Short", stop=shortStopDyn, limit=limitShort)
+
+// === ВИЗУАЛИЗАЦИЯ ===
+plot(emaFast, color=color.new(color.blue, 0),  title="EMA Fast")
+plot(emaSlow, color=color.new(color.red,  0),  title="EMA Slow")
+plot(longStopDyn,  color=color.new(color.green, 0),  title="Long Stop (dyn)")
+plot(shortStopDyn, color=color.new(color.orange,0),  title="Short Stop (dyn)")
+
+// Метки добора
+plotshape(addEnabled and addCondHit, title="Add cond hit",
+          style=shape.triangleup, location=location.belowbar, size=size.tiny, color=color.new(color.green, 0))
+plotshape(addEnabled and addSent,    title="Add SENT",
+          style=shape.arrowup, location=location.belowbar, size=size.small, color=color.new(color.green, 0))
